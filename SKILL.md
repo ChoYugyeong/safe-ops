@@ -36,7 +36,7 @@ The plan prints per-target kind, item count, bytes, and a `TOTAL`. Two warnings 
 node bin/safetrash.cjs apply --path <target> --reason "<why>" --yes [--allow-recent] --owner <agent-id>
 ```
 
-`apply` takes the host lock, moves each target, verifies it arrived, records a sha256 for every file, writes `manifest.json`, and appends to `audit.log`. It refuses the whole transaction if any path is denied, if the lock is held, or if anything was modified inside the recency window.
+`apply` takes the host lock, moves each target, verifies it arrived, records a sha256 for every file, writes `manifest.json`, and appends to `audit.log`. It refuses the whole transaction if any path is denied, if the lock is held, if anything was modified inside the recency window, or if a rename precheck finds a target that cannot be moved (held open as a process's working directory, vanished, or on another volume than the quarantine). Every apply gets its own transaction directory (`YYYYMMDD-HHMMSS-mmm[-n]`) and its manifest is never overwritten. If a move still fails partway, the targets already moved are rolled back; any that cannot go back stay in the transaction with a `partial: true` manifest so `restore` works.
 
 **Recover when something turns out to be needed:**
 

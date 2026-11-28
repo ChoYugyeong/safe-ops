@@ -288,3 +288,184 @@ test("CLI apply refuses without --yes and round-trips with it", () => {
     clean(dir);
   }
 });
+
+// Hold a directory as a child process's working directory (on Windows this
+// blocks renaming it, like a shell or dev server left open inside a worktree).
+function holdAsCwd(target) {
+  const { spawn } = require("node:child_process");
+  const child = spawn(process.execPath, ["-e", "process.stdout.write('ready');setTimeout(()=>{},30000)"], { cwd: target });
+  return new Promise((resolve) => child.stdout.once("data", () => resolve(child)));
+}
+
+async function release(child) {
+  if (child.exitCode !== null) return;
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  child.kill();
+  await exited;
+}
+
+function multiWorkspace(names) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "safetrash-multi-"));
+  const quarantine = path.join(dir, "quarantine");
+  const targets = names.map((name) => {
+    const target = path.join(dir, name);
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, "f.txt"), name);
+    return target;
+  });
+  return { dir, quarantine, targets };
+}
+
+function transactionDirs(quarantine) {
+  if (!fs.existsSync(quarantine)) return [];
+  return fs.readdirSync(quarantine, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+}
+
+test("back-to-back applies get distinct transactions, each fully restorable", () => {
+  const { dir, quarantine, targets } = multiWorkspace(["a", "b", "c", "d", "e"]);
+  try {
+    // A tight loop lands several applies in the same second (usually the same millisecond).
+    const ids = targets.map((target) => apply(plan([target]), { quarantine, reason: "burst", owner: "tester", allowRecent: true }).id);
+    assert.equal(new Set(ids).size, targets.length, `ids must be unique: ${ids.join(", ")}`);
+    for (const id of ids) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(quarantine, id, "manifest.json"), "utf8"));
+      assert.equal(manifest.entries.length, 1);
+      assert.equal(manifest.id, id);
+    }
+    for (const id of ids) assert.equal(restore(id, { quarantine }).restored.length, 1);
+    for (const target of targets) assert.equal(fs.existsSync(path.join(target, "f.txt")), true);
+  } finally {
+    clean(dir);
+  }
+});
+
+test("an explicit transaction id that already exists is refused and its manifest kept", () => {
+  const { dir, quarantine, targets } = multiWorkspace(["first", "second"]);
+  try {
+    const first = apply(plan([targets[0]]), { quarantine, id: "fixed-id", reason: "one", owner: "tester", allowRecent: true });
+    assert.equal(first.applied, true);
+    const before = fs.readFileSync(path.join(quarantine, "fixed-id", "manifest.json"), "utf8");
+
+    assert.throws(
+      () => apply(plan([targets[1]]), { quarantine, id: "fixed-id", reason: "two", owner: "tester", allowRecent: true }),
+      /transaction already exists/,
+    );
+    assert.equal(fs.existsSync(targets[1]), true, "the second target must not move");
+    assert.equal(fs.readFileSync(path.join(quarantine, "fixed-id", "manifest.json"), "utf8"), before);
+  } finally {
+    clean(dir);
+  }
+});
+
+test("precheck refuses the batch before moving anything when a target vanished after plan", () => {
+  const { dir, quarantine, targets } = multiWorkspace(["a", "b", "c"]);
+  try {
+    const planned = plan(targets);
+    fs.rmSync(targets[1], { recursive: true });
+    const result = apply(planned, { quarantine, reason: "vanished", owner: "tester", allowRecent: true });
+    assert.equal(result.applied, false);
+    assert.match(result.reason, /cannot be moved, nothing was moved/);
+    assert.equal(fs.existsSync(targets[0]), true);
+    assert.equal(fs.existsSync(targets[2]), true);
+    assert.deepEqual(transactionDirs(quarantine), []);
+    assert.equal(fs.readdirSync(dir).some((name) => name.includes("safetrash-probe")), false, "no probe names left behind");
+  } finally {
+    clean(dir);
+  }
+});
+
+test("precheck refuses the batch when a target is held as a process's cwd", { skip: process.platform !== "win32" }, async () => {
+  const { dir, quarantine, targets } = multiWorkspace(["a", "held", "c"]);
+  const child = await holdAsCwd(targets[1]);
+  try {
+    const result = apply(plan(targets), { quarantine, reason: "locked", owner: "tester", allowRecent: true });
+    assert.equal(result.applied, false);
+    assert.match(result.reason, /held: E(BUSY|PERM|ACCES)/);
+    for (const target of targets) assert.equal(fs.existsSync(target), true);
+    assert.deepEqual(transactionDirs(quarantine), []);
+  } finally {
+    await release(child);
+    clean(dir);
+  }
+});
+
+test("a move that fails partway rolls the already-moved targets back", { skip: process.platform !== "win32" }, async () => {
+  const { dir, quarantine, targets } = multiWorkspace(["a", "b", "held", "d"]);
+  const child = await holdAsCwd(targets[2]);
+  try {
+    // skipPrecheck simulates the lock appearing between the precheck and the move.
+    assert.throws(
+      () => apply(plan(targets), { quarantine, reason: "race", owner: "tester", allowRecent: true, skipPrecheck: true }),
+      (error) => /rolled back 2 already-moved target\(s\)/.test(error.message) && error.stuck.length === 0,
+    );
+    for (const target of targets) assert.equal(fs.readFileSync(path.join(target, "f.txt"), "utf8"), path.basename(target));
+    assert.deepEqual(transactionDirs(quarantine), [], "the emptied transaction directory is removed");
+    const log = fs.readFileSync(path.join(quarantine, AUDIT_LOG), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(log.at(-1).action, "apply-failed");
+    assert.deepEqual(log.at(-1).rolledBack.sort(), [targets[0], targets[1]].sort());
+  } finally {
+    await release(child);
+    clean(dir);
+  }
+});
+
+test("a failed move rolls back on any platform (injected rename failure)", () => {
+  const { dir, quarantine, targets } = multiWorkspace(["a", "b", "c"]);
+  try {
+    let calls = 0;
+    const flaky = (from, to) => {
+      calls += 1;
+      if (calls === 2) throw Object.assign(new Error("EBUSY: injected"), { code: "EBUSY" });
+      fs.renameSync(from, to);
+    };
+    assert.throws(
+      () => apply(plan(targets), { quarantine, reason: "flaky", owner: "tester", allowRecent: true, _rename: flaky }),
+      /rolled back 1 already-moved/,
+    );
+    for (const target of targets) assert.equal(fs.existsSync(target), true);
+    assert.deepEqual(transactionDirs(quarantine), []);
+  } finally {
+    clean(dir);
+  }
+});
+
+test("targets that cannot be rolled back get a manifest so restore still works", () => {
+  const { dir, quarantine, targets } = multiWorkspace(["a", "b", "c"]);
+  try {
+    let calls = 0;
+    const flaky = (from, to) => {
+      calls += 1;
+      if (calls === 3) throw Object.assign(new Error("EBUSY: injected"), { code: "EBUSY" });
+      fs.renameSync(from, to);
+    };
+    let caught;
+    try {
+      apply(plan(targets), {
+        quarantine,
+        reason: "stuck",
+        owner: "tester",
+        allowRecent: true,
+        _rename: flaky,
+        _rollbackRename: () => {
+          throw new Error("EPERM: injected");
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught, "apply must throw");
+    assert.match(caught.message, /2 target\(s\) could not be moved back/);
+    assert.equal(fs.existsSync(targets[2]), true, "the failed target never moved");
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(quarantine, caught.id, "manifest.json"), "utf8"));
+    assert.equal(manifest.partial, true);
+    assert.deepEqual(manifest.entries.map((entry) => entry.resolved), [targets[0], targets[1]]);
+    assert.equal(manifest.entries.some((entry) => "destination" in entry), false);
+
+    const restored = restore(caught.id, { quarantine });
+    assert.deepEqual(restored.restored.sort(), [targets[0], targets[1]].sort());
+    for (const target of targets) assert.equal(fs.existsSync(path.join(target, "f.txt")), true);
+  } finally {
+    clean(dir);
+  }
+});

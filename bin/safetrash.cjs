@@ -218,9 +218,81 @@ function plan(paths, options = {}) {
   return { ok, entries, totalBytes, totalEntries, warnings };
 }
 
+/**
+ * Base transaction id: YYYYMMDD-HHMMSS-mmm. Uniqueness comes from
+ * createTransactionDir, which claims the directory atomically and adds a
+ * numeric suffix when the same millisecond is already taken.
+ */
 function transactionId(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  const pad = (n, width = 2) => String(n).padStart(width, "0");
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}`;
+}
+
+/**
+ * Create a fresh transaction directory and return its id. Never reuses an
+ * existing directory: an explicit id that already exists is an error, and a
+ * generated id that collides gets a -1, -2, ... suffix.
+ */
+function createTransactionDir(root, requestedId) {
+  fs.mkdirSync(root, { recursive: true });
+  if (requestedId) {
+    try {
+      fs.mkdirSync(path.join(root, requestedId));
+    } catch (error) {
+      if (error.code === "EEXIST") throw new Error(`transaction already exists: ${requestedId}`);
+      throw error;
+    }
+    return requestedId;
+  }
+  const base = transactionId();
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    const id = attempt === 0 ? base : `${base}-${attempt}`;
+    try {
+      fs.mkdirSync(path.join(root, id));
+      return id;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+  }
+  throw new Error(`could not allocate a transaction id near ${base}`);
+}
+
+function sameVolume(a, b) {
+  try {
+    return fs.statSync(a).dev === fs.statSync(b).dev;
+  } catch (error) {
+    return true; // Unknown: let the real move report the problem.
+  }
+}
+
+/**
+ * Before anything moves, prove each target can be renamed: rename it to a
+ * sibling probe name and straight back. This catches a folder held as some
+ * process's working directory, an open file without delete sharing, a target
+ * that vanished since `plan`, and a quarantine on another volume.
+ */
+function precheck(entries, root) {
+  const problems = [];
+  for (const entry of entries) {
+    if (!sameVolume(path.dirname(entry.resolved), root)) {
+      problems.push(`${entry.resolved}: quarantine ${root} is on a different volume`);
+      continue;
+    }
+    const probe = `${entry.resolved}.safetrash-probe-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
+    try {
+      fs.renameSync(entry.resolved, probe);
+    } catch (error) {
+      problems.push(`${entry.resolved}: ${error.code || error.message}`);
+      continue;
+    }
+    try {
+      fs.renameSync(probe, entry.resolved);
+    } catch (error) {
+      // Extremely unlikely, but never leave it silently renamed.
+      throw new Error(`precheck could not undo its probe rename; the target is now at ${probe} (${error.message})`);
+    }
+  }
+  return problems;
 }
 
 function fileHash(file) {
@@ -249,9 +321,62 @@ function destinationFor(dir, index, name, taken) {
 }
 
 /**
+ * Undo a partial apply: move already-moved targets back (newest first). Anything
+ * that cannot go back stays in the quarantine with a manifest describing it, so
+ * `restore` still works; an emptied transaction directory is removed.
+ */
+function rollBack(dir, id, moved, options, cause) {
+  const rename = options._rollbackRename || fs.renameSync;
+  const rolledBack = [];
+  const stuck = [];
+  for (const entry of [...moved].reverse()) {
+    try {
+      if (fs.existsSync(entry.resolved)) throw new Error("original path is occupied again");
+      rename(entry.destination, entry.resolved);
+      rolledBack.push(entry.resolved);
+    } catch (error) {
+      stuck.push({ entry, error: error.message });
+    }
+  }
+
+  const manifestPath = path.join(dir, MANIFEST);
+  if (stuck.length > 0) {
+    const manifest = {
+      id,
+      reason: String(options.reason).trim(),
+      owner: options.owner || "unknown",
+      host: os.hostname(),
+      createdAt: new Date().toISOString(),
+      tool: "safetrash",
+      partial: true,
+      error: cause.message,
+      totalBytes: stuck.reduce((sum, item) => sum + (item.entry.bytes || 0), 0),
+      totalEntries: stuck.reduce((sum, item) => sum + (item.entry.entries || 0), 0),
+      entries: stuck.reverse().map(({ entry, error }) => {
+        const { destination, ...rest } = entry;
+        return { ...rest, verified: fs.existsSync(destination), movedAt: new Date().toISOString(), rollbackError: error };
+      }),
+    };
+    // This directory was created by this transaction, so the only manifest that
+    // could already be here is this transaction's own half-written one.
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+  } else {
+    try {
+      fs.rmSync(manifestPath, { force: true });
+      fs.rmdirSync(dir); // Non-recursive: only succeeds when the directory is empty.
+    } catch (error) {
+      // Leave a non-empty directory alone.
+    }
+  }
+  return { rolledBack, stuck: stuck.map((item) => item.entry.resolved) };
+}
+
+/**
  * Move every planned entry into the quarantine and record it.
- * Refuses the whole transaction if any entry is not ok, or if a target changed
- * within the recency window and `allowRecent` was not given.
+ * Refuses the whole transaction if any entry is not ok, if a target changed
+ * within the recency window and `allowRecent` was not given, or if the rename
+ * precheck finds a target that cannot be moved. If a move still fails partway,
+ * the already-moved targets are rolled back (see rollBack).
  */
 function apply(planned, options = {}) {
   if (!options.reason || !String(options.reason).trim()) throw new Error("a reason is required");
@@ -267,8 +392,6 @@ function apply(planned, options = {}) {
   }
 
   const root = options.quarantine || QUARANTINE_ROOT;
-  const id = options.id || transactionId();
-  const dir = path.join(root, id);
   const lockPath = options.lockPath || path.join(root, ".safe-trash.lock");
   const owner = options.owner || "";
 
@@ -282,8 +405,24 @@ function apply(planned, options = {}) {
     }
   }
 
+  let id = null;
+  let dir = null;
+  const moved = [];
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(root, { recursive: true });
+    const blocked = options.skipPrecheck ? [] : precheck(planned.entries, root);
+    if (blocked.length > 0) {
+      audit(root, { at: new Date().toISOString(), action: "apply-refused", reason: String(options.reason), blocked });
+      return {
+        applied: false,
+        reason: `refusing: ${blocked.length} target(s) cannot be moved, nothing was moved: ${blocked.join("; ")}`,
+        entries: planned.entries,
+        blocked,
+      };
+    }
+
+    id = createTransactionDir(root, options.id);
+    dir = path.join(root, id);
     const manifest = {
       id,
       reason: String(options.reason).trim(),
@@ -302,7 +441,8 @@ function apply(planned, options = {}) {
       const destination = path.join(dir, storedAs);
       const hash = entry.kind === "file" ? fileHash(entry.resolved) : null;
 
-      fs.renameSync(entry.resolved, destination);
+      (options._rename || fs.renameSync)(entry.resolved, destination);
+      moved.push({ ...entry, storedAs, hash, destination });
 
       const arrived = fs.existsSync(destination);
       const verified = arrived && (entry.kind === "file"
@@ -313,7 +453,8 @@ function apply(planned, options = {}) {
       manifest.entries.push({ ...entry, storedAs, hash, verified, movedAt: new Date().toISOString() });
     }
 
-    fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(manifest, null, 2), "utf8");
+    // "wx": a manifest is written exactly once per transaction, never replaced.
+    fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(manifest, null, 2), { encoding: "utf8", flag: "wx" });
     audit(root, {
       at: manifest.createdAt,
       action: "apply",
@@ -325,7 +466,29 @@ function apply(planned, options = {}) {
     });
     return { applied: true, id, dir, manifest };
   } catch (error) {
-    audit(root, { at: new Date().toISOString(), action: "apply-failed", id, reason: String(options.reason), error: error.message });
+    const outcome = id ? rollBack(dir, id, moved, options, error) : { rolledBack: [], stuck: [] };
+    audit(root, {
+      at: new Date().toISOString(),
+      action: "apply-failed",
+      id,
+      reason: String(options.reason),
+      error: error.message,
+      rolledBack: outcome.rolledBack,
+      stuck: outcome.stuck,
+    });
+    if (outcome.rolledBack.length > 0 || outcome.stuck.length > 0) {
+      const parts = [`apply failed: ${error.message}`];
+      if (outcome.rolledBack.length > 0) parts.push(`rolled back ${outcome.rolledBack.length} already-moved target(s)`);
+      if (outcome.stuck.length > 0) {
+        parts.push(`${outcome.stuck.length} target(s) could not be moved back and remain in ${dir} (manifest written; use restore --id ${id})`);
+      }
+      const wrapped = new Error(parts.join("; "));
+      wrapped.cause = error;
+      wrapped.rolledBack = outcome.rolledBack;
+      wrapped.stuck = outcome.stuck;
+      wrapped.id = id;
+      throw wrapped;
+    }
     throw error;
   } finally {
     if (held) {

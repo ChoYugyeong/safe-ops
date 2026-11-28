@@ -56,7 +56,7 @@ The full account is in [docs/INCIDENT.md](docs/INCIDENT.md). The fail-closed che
 | Command | What happens |
 |---|---|
 | `plan` | Resolves every path, classifies it, measures it (items + bytes), and prints a total. Changes nothing. |
-| `apply` | Takes the host lock, moves each target into `~/.safe-trash/<id>/`, verifies the move landed, records a sha256 per file, writes `manifest.json`, appends `audit.log`. |
+| `apply` | Takes the host lock, prechecks that every target can be renamed, moves each target into a fresh `~/.safe-trash/<id>/`, verifies the move landed, records a sha256 per file, writes `manifest.json` once, appends `audit.log`. Rolls back if a move fails partway. |
 | `list` | Shows quarantine transactions with size, reason, and owner. |
 | `restore` | Moves targets back, verifying the recorded checksums. Refuses to overwrite an existing path. |
 | `purge` | The only irreversible command. Deletes a transaction after the restore window. |
