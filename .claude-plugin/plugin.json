@@ -1,6 +1,6 @@
 {
   "name": "safe-ops",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Guard rails for destructive operations: quarantine instead of delete, refuse protected paths, lock host mutations. Use before rm -rf / Remove-Item -Recurse, before uninstalling or reinstalling software, before wiping caches, or whenever a task says clean, reset, prune, or free-up-space.",
   "author": {
     "name": "ChoYugyeong",
